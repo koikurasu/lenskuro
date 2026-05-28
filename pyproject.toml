@@ -1,0 +1,17 @@
+[project]
+name = "lenskuro"
+version = "0.1.0"
+description = "Generate mokuro files using Google Lens via chrome-lens-py"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "chrome-lens-py",
+    "pillow",
+]
+
+[project.scripts]
+lenskuro = "lenskuro.run:run"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
