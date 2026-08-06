@@ -42,8 +42,11 @@ async def _process_image(api: LensAPI, image_path: Path, language: str) -> Dict[
     with Image.open(image_path) as img:
         img_rgb = img.convert('RGB')
         img_width, img_height = img_rgb.size
+        # Skip OCR for images smaller than 50px in either dimension
+        if img_width < 50 or img_height < 50:
+            raise UnidentifiedImageError(f"Image {image_path.name} is too small ({img_width}x{img_height}) for OCR")
         
-        max_retries = 5
+        max_retries = 8
         base_delay = 2.0
         for attempt in range(1, max_retries + 1):
             try:
