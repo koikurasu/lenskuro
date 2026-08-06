@@ -179,9 +179,23 @@ async def run_async(args):
             
         for volume_path in volume_iterator:
             volume_name = _get_volume_name(volume_path)
+            # Skip processing if the mokuro file already exists
+            output_mokuro_path = volume_path.parent / f"{volume_name}.mokuro"
+            if output_mokuro_path.exists():
+                if args.verbose:
+                    log.info(f"Skipping {output_mokuro_path.name} – already exists")
+                else:
+                    print(f"Skipping {output_mokuro_path.name} – already exists")
+                continue
             if args.verbose:
                 log.info(f"Starting volume: {volume_name}")
-            
+            if output_mokuro_path.exists():
+                if args.verbose:
+                    log.info(f"Skipping {output_mokuro_path.name} – already exists")
+                else:
+                    print(f"Skipping {output_mokuro_path.name} – already exists")
+                continue
+
             lens_json_pages: List[Dict[str, Any]] = []
             try:
                 if volume_path.is_dir():
@@ -202,18 +216,16 @@ async def run_async(args):
                 else:
                     raise
             
-            output_mokuro_path = volume_path.parent / f"{volume_name}.mokuro"
-            
             mokuro_data = generate_mokuro_volume(
                 title=metadata['title'],
                 title_uuid=str(metadata['title_uuid']),
                 volume_name=volume_name,
                 volume_json_data=lens_json_pages,
             )
-            
+
             with open(output_mokuro_path, 'w', encoding='utf-8') as f:
                 json.dump(mokuro_data, f, ensure_ascii=False, indent=2)
-            
+
             if args.verbose:
                 log.info(f"Generated {output_mokuro_path.name}")
         
