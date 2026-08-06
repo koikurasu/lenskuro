@@ -8,14 +8,16 @@ import zipfile
 from pathlib import Path
 from typing import Dict, Any, List
 
-from PIL import Image
+import httpx
+from PIL import Image, UnidentifiedImageError
 from chrome_lens_py import LensAPI
+from chrome_lens_py.exceptions import LensAPIError
 
 from lenskuro.converter import generate_mokuro_volume
 
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
@@ -41,11 +43,27 @@ async def _process_image(api: LensAPI, image_path: Path, language: str) -> Dict[
         img_rgb = img.convert('RGB')
         img_width, img_height = img_rgb.size
         
-        result = await api.process_image(
-            image_path=img_rgb,
-            ocr_language=language,
-            output_format='lines',
-        )
+        max_retries = 5
+        base_delay = 2.0
+        for attempt in range(1, max_retries + 1):
+            try:
+                result = await api.process_image(
+                    image_path=img_rgb,
+                    ocr_language=language,
+                    output_format='lines',
+                )
+                break
+            except (LensAPIError, httpx.HTTPError) as e:
+                if attempt == max_retries:
+                    log.error(f"Failed to process image {image_path.name} after {max_retries} attempts.")
+                    raise
+                
+                delay = base_delay * (2 ** (attempt - 1))
+                log.warning(
+                    f"Transient error processing {image_path.name} (attempt {attempt}/{max_retries}): {e}. "
+                    f"Retrying in {delay:.1f}s..."
+                )
+                await asyncio.sleep(delay)
         
         return {
             'json_data': result,
@@ -55,16 +73,41 @@ async def _process_image(api: LensAPI, image_path: Path, language: str) -> Dict[
         }
 
 
-async def _process_directory(api: LensAPI, volume_path: Path, language: str) -> List[Dict[str, Any]]:
+async def _process_directory(api: LensAPI, volume_path: Path, language: str, volume_name: str = None, verbose: bool = False) -> List[Dict[str, Any]]:
     """Process all images in a directory."""
     results: List[Dict[str, Any]] = []
     
-    for p in sorted(volume_path.iterdir()):
-        if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES:
+    images = [
+        p for p in sorted(volume_path.iterdir())
+        if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+        and not p.name.startswith("._")
+        and "__MACOSX" not in p.parts
+    ]
+    if not images:
+        return results
+    
+    if verbose:
+        for p in images:
             log.info(f"  Processing: {p.name}")
             try:
                 result = await _process_image(api, p, language)
                 results.append(result)
+            except (UnidentifiedImageError, OSError) as e:
+                log.warning(f"  Skipping invalid/corrupt image {p.name}: {e}")
+                continue
+            except Exception as e:
+                log.error(f"    Error processing {p.name}: {e}")
+                raise
+    else:
+        from tqdm import tqdm
+        desc = f"Processing {volume_name}" if volume_name else "Processing"
+        for p in tqdm(images, desc=desc, unit="img", leave=False):
+            try:
+                result = await _process_image(api, p, language)
+                results.append(result)
+            except (UnidentifiedImageError, OSError) as e:
+                log.warning(f"Skipping invalid/corrupt image {p.name}: {e}")
+                continue
             except Exception as e:
                 log.error(f"    Error processing {p.name}: {e}")
                 raise
@@ -72,7 +115,7 @@ async def _process_directory(api: LensAPI, volume_path: Path, language: str) -> 
     return results
 
 
-async def _process_file(api: LensAPI, volume_path: Path, language: str) -> List[Dict[str, Any]]:
+async def _process_file(api: LensAPI, volume_path: Path, language: str, volume_name: str = None, verbose: bool = False) -> List[Dict[str, Any]]:
     """Process images in a CBZ/ZIP file."""
     with tempfile.TemporaryDirectory(prefix=TEMP_DIRECTORY_PREFIX) as temp_dir:
         temp_path = Path(temp_dir)
@@ -80,7 +123,7 @@ async def _process_file(api: LensAPI, volume_path: Path, language: str) -> List[
             for entry in f.infolist():
                 f.extract(entry, temp_path)
         
-        return await _process_directory(api, temp_path, language)
+        return await _process_directory(api, temp_path, language, volume_name=volume_name, verbose=verbose)
 
 
 async def run_async(args):
@@ -112,46 +155,72 @@ async def run_async(args):
         metadata['title_uuid'] = uuid.uuid4()
         metadata['parent_dir'] = args.parent_dir
     
-    log.info(f"Processing {len(volume_paths)} volume(s) for '{metadata['title']}'")
-    log.info(f"OCR language: {args.language}")
+    if args.verbose:
+        log.info(f"Processing {len(volume_paths)} volume(s) for '{metadata['title']}'")
+        log.info(f"OCR language: {args.language}")
+    else:
+        print(f"Processing {len(volume_paths)} volume(s) for '{metadata['title']}' (OCR language: {args.language})")
     
     api = LensAPI()
     
-    for volume_path in volume_paths:
-        volume_name = _get_volume_name(volume_path)
-        log.info(f"Starting volume: {volume_name}")
+    if not args.verbose:
+        from tqdm.contrib.logging import logging_redirect_tqdm
+        context = logging_redirect_tqdm()
+    else:
+        import contextlib
+        context = contextlib.nullcontext()
         
-        lens_json_pages: List[Dict[str, Any]] = []
-        try:
-            if volume_path.is_dir():
-                lens_json_pages = await _process_directory(api, volume_path, args.language)
-            elif _is_supported_archive(volume_path):
-                lens_json_pages = await _process_file(api, volume_path, args.language)
-            else:
-                log.warning(f"Skipping unsupported volume: {volume_path}")
-                continue
-        except Exception as e:
-            if args.ignore_errors:
-                log.error(f"Error processing volume {volume_name}: {e}")
-                continue
-            else:
-                raise
+    with context:
+        if not args.verbose and len(volume_paths) > 1:
+            from tqdm import tqdm
+            volume_iterator = tqdm(volume_paths, desc="Overall Progress", unit="vol")
+        else:
+            volume_iterator = volume_paths
+            
+        for volume_path in volume_iterator:
+            volume_name = _get_volume_name(volume_path)
+            if args.verbose:
+                log.info(f"Starting volume: {volume_name}")
+            
+            lens_json_pages: List[Dict[str, Any]] = []
+            try:
+                if volume_path.is_dir():
+                    lens_json_pages = await _process_directory(
+                        api, volume_path, args.language, volume_name=volume_name, verbose=args.verbose
+                    )
+                elif _is_supported_archive(volume_path):
+                    lens_json_pages = await _process_file(
+                        api, volume_path, args.language, volume_name=volume_name, verbose=args.verbose
+                    )
+                else:
+                    log.warning(f"Skipping unsupported volume: {volume_path}")
+                    continue
+            except Exception as e:
+                if args.ignore_errors:
+                    log.error(f"Error processing volume {volume_name}: {e}")
+                    continue
+                else:
+                    raise
+            
+            output_mokuro_path = volume_path.parent / f"{volume_name}.mokuro"
+            
+            mokuro_data = generate_mokuro_volume(
+                title=metadata['title'],
+                title_uuid=str(metadata['title_uuid']),
+                volume_name=volume_name,
+                volume_json_data=lens_json_pages,
+            )
+            
+            with open(output_mokuro_path, 'w', encoding='utf-8') as f:
+                json.dump(mokuro_data, f, ensure_ascii=False, indent=2)
+            
+            if args.verbose:
+                log.info(f"Generated {output_mokuro_path.name}")
         
-        output_mokuro_path = volume_path.parent / f"{volume_name}.mokuro"
-        
-        mokuro_data = generate_mokuro_volume(
-            title=metadata['title'],
-            title_uuid=str(metadata['title_uuid']),
-            volume_name=volume_name,
-            volume_json_data=lens_json_pages,
-        )
-        
-        with open(output_mokuro_path, 'w', encoding='utf-8') as f:
-            json.dump(mokuro_data, f, ensure_ascii=False, indent=2)
-        
-        log.info(f"Generated {output_mokuro_path.name}")
-    
-    log.info("All volumes successfully generated.")
+    if args.verbose:
+        log.info("All volumes successfully generated.")
+    else:
+        print("All volumes successfully generated.")
 
 
 def run():
@@ -179,8 +248,20 @@ def run():
         action="store_true",
         help="Continue processing volumes even if an error occurs",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print verbose logging output, including Google Lens API calls",
+    )
     args = parser.parse_args()
     
+    log_level = logging.INFO if args.verbose else logging.WARNING
+    logging.getLogger().setLevel(log_level)
+    
+    if not args.verbose:
+        for logger_name in ["chrome_lens_py", "httpx", "httpcore"]:
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
+            
     asyncio.run(run_async(args))
 
 
